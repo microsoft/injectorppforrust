@@ -59,7 +59,7 @@ impl WhenCalled {
     pub(crate) fn will_return_boolean_thread_local(self, value: bool) -> ThreadRegistration {
         // Generate a small JIT block that returns the boolean value
         #[cfg(target_arch = "x86_64")]
-        let (jit_size, asm_code_vec) = {
+        let asm_code_vec = {
             let code: [u8; 8] = [
                 0x48,
                 0xC7,
@@ -70,11 +70,11 @@ impl WhenCalled {
                 0x00, // imm32
                 0xC3, // ret
             ];
-            (8usize, code.to_vec())
+            code.to_vec()
         };
 
         #[cfg(target_arch = "aarch64")]
-        let (jit_size, asm_code_vec) = {
+        let asm_code_vec = {
             use super::arm64_codegenerator::*;
             use super::utils::{bool_array_to_u32, u8_to_bits};
 
@@ -86,32 +86,22 @@ impl WhenCalled {
             let mut code = Vec::with_capacity(8);
             code.extend_from_slice(&bool_array_to_u32(movz).to_le_bytes());
             code.extend_from_slice(&bool_array_to_u32(ret).to_le_bytes());
-            (8usize, code)
+            code
         };
 
         #[cfg(target_arch = "arm")]
-        let (jit_size, asm_code_vec) = {
+        let asm_code_vec = {
             // ARM mode: MOV r0, #value; BX lr
             let mov_r0: u32 = 0xE3A00000 | (value as u32); // MOV r0, #0 or #1
             let bx_lr: u32 = 0xE12FFF1E; // BX lr
             let mut code = Vec::with_capacity(8);
             code.extend_from_slice(&mov_r0.to_le_bytes());
             code.extend_from_slice(&bx_lr.to_le_bytes());
-            (8usize, code)
+            code
         };
 
-        let jit_memory = allocate_jit_memory(&self.func_ptr, jit_size);
-
-        unsafe {
-            inject_asm_code(&asm_code_vec, jit_memory);
-        }
-
-        let replacement_addr = jit_memory as usize;
-        thread_local_registry::register_replacement(
-            &self.func_ptr,
-            replacement_addr,
-            Some((jit_memory, jit_size)),
-        )
+        let stub = thread_local_registry::ReturnStub::new(&self.func_ptr, &asm_code_vec);
+        thread_local_registry::register_replacement(&self.func_ptr, stub.address(), Some(stub))
     }
 
     /// Patches the target function to return a fixed boolean via direct JMP (0.4.0-style).

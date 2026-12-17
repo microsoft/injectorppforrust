@@ -10,6 +10,41 @@ extern "C" {
 }
 
 #[test]
+fn test_jit_allocation_does_not_consume_mincore_mock() {
+    use libc::{c_void, mincore};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    #[inline(never)]
+    fn target() -> bool {
+        std::hint::black_box(false)
+    }
+
+    let mut injector = InjectorPP::new();
+    injector
+        .when_called(injectorpp::func!(
+            unsafe{} extern "C" fn (mincore)(*mut c_void, usize, *mut u8) -> c_int
+        ))
+        .will_execute(injectorpp::fake!(
+            func_type: unsafe extern "C" fn(_addr: *mut c_void, _len: usize, _vec: *mut u8) -> c_int,
+            assign: { CALLS.fetch_add(1, Ordering::Relaxed); },
+            returns: -1
+        ));
+
+    injector
+        .when_called(injectorpp::func!(fn (target)() -> bool))
+        .will_return_boolean(true);
+    assert!(target());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        unsafe { mincore(std::ptr::null_mut(), 0, std::ptr::null_mut()) },
+        -1
+    );
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn test_fake_shm_open_should_return_fixed_fd() {
     // Fake shm_open to always return file descriptor 32
     let mut injector = InjectorPP::new();
