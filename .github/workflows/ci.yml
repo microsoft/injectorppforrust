@@ -61,7 +61,7 @@ jobs:
         run: |
           sudo dpkg --add-architecture armhf
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-linux-gnueabihf libssl-dev:armhf pkg-config
+          sudo apt-get install -y gcc-arm-linux-gnueabihf libssl-dev:armhf pkg-config qemu-user
 
       # Add Rust target for all targets
       - name: Add Rust target
@@ -96,6 +96,9 @@ jobs:
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
           CARGO_TARGET_THUMBV7NEON_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+          # Hosted ARM64 runners no longer guarantee native 32-bit ARM execution.
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+          CARGO_TARGET_THUMBV7NEON_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
           OPENSSL_LIB_DIR: /usr/lib/arm-linux-gnueabihf
           OPENSSL_INCLUDE_DIR: /usr/include/openssl
           PKG_CONFIG_ALLOW_CROSS: 1
