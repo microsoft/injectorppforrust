@@ -91,11 +91,44 @@ unsafe impl Send for MethodEntry {}
 static REGISTRY: std::sync::LazyLock<Mutex<HashMap<usize, MethodEntry>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub(crate) struct ReturnStub {
+    ptr: *mut u8,
+    size: usize,
+}
+
+impl ReturnStub {
+    pub(crate) fn new(_src: &FuncPtrInternal, code: &[u8]) -> Self {
+        // The dispatcher jumps through a register. Unlike a trampoline, this
+        // stub has no PC-relative instructions and can be placed anywhere.
+        #[cfg(target_os = "linux")]
+        let ptr = allocate_jit_memory_unix(None, code.len());
+        #[cfg(not(target_os = "linux"))]
+        let ptr = allocate_jit_memory(_src, code.len());
+
+        let stub = Self {
+            ptr,
+            size: code.len(),
+        };
+        unsafe { inject_asm_code(code, ptr) };
+        stub
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.ptr as usize
+    }
+}
+
+impl Drop for ReturnStub {
+    fn drop(&mut self) {
+        unsafe { free_jit_block(self.ptr, self.size) };
+    }
+}
+
 /// A registration handle for a thread-local function replacement.
 /// When dropped, it unregisters the replacement and potentially restores the original function.
 pub(crate) struct ThreadRegistration {
     method_key: usize,
-    extra_jit: Option<(*mut u8, usize)>,
+    extra_jit: Option<ReturnStub>,
 }
 
 // Safety: ThreadRegistration is intentionally !Send because it's tied to the creating thread's
@@ -109,11 +142,7 @@ impl Drop for ThreadRegistration {
         // Free extra JIT block (e.g., return-boolean code) if any.
         // This is safe because tls_remove above already ensures no dispatcher
         // will route to this block from the current thread.
-        if let Some((ptr, _size)) = self.extra_jit {
-            unsafe {
-                free_jit_block(ptr, _size);
-            }
-        }
+        drop(self.extra_jit.take());
 
         // Decrement ref_count in global registry.
         // We intentionally do NOT restore the original function bytes or free the
@@ -200,7 +229,7 @@ fn check_arm32_patch_overlap(func_addr: *mut u8, registry: &HashMap<usize, Metho
 pub(crate) fn register_replacement(
     func_ptr: &FuncPtrInternal,
     replacement_addr: usize,
-    extra_jit: Option<(*mut u8, usize)>,
+    extra_jit: Option<ReturnStub>,
 ) -> ThreadRegistration {
     // Resolve import thunks (jmp [rip+disp]) to the actual function address.
     // This is critical on Windows x86_64 where extern functions go through an IAT thunk.

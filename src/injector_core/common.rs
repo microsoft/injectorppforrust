@@ -46,7 +46,7 @@ impl FuncPtrInternal {
 pub(crate) fn allocate_jit_memory(src: &FuncPtrInternal, code_size: usize) -> *mut u8 {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        allocate_jit_memory_unix(src, code_size)
+        allocate_jit_memory_unix(Some(src), code_size)
     }
 
     #[cfg(target_os = "windows")]
@@ -57,26 +57,24 @@ pub(crate) fn allocate_jit_memory(src: &FuncPtrInternal, code_size: usize) -> *m
 
 // See https://github.com/microsoft/injectorppforrust/issues/84
 // See https://github.com/microsoft/injectorppforrust/issues/88
-/// Allocate JIT memory on Unix platforms.
+/// Allocate JIT memory near `src`, or let the kernel choose for an indirect target.
 ///
 /// On MacOS, both aarch64 and x86_64 architectures have a ±2GB memory range.
 /// On Linux, both aarch64 and x86_64 architectures have a ±128MB memory range.
-/// Other architectures have no enforced address range constraint.
+/// On Linux ARM32 the range is ±16MB.
 ///
 /// # Panics
-/// Panics if memory allocation fails or if no memory is found within the valid address range on
-/// `aarch64` or `x86_64`.
+/// Panics if memory allocation fails or no memory is found within the requested range.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "arm"))]
-fn allocate_jit_memory_unix(_src: &FuncPtrInternal, code_size: usize) -> *mut u8 {
+pub(super) fn allocate_jit_memory_unix(src: Option<&FuncPtrInternal>, code_size: usize) -> *mut u8 {
     #[cfg(target_os = "macos")]
     let flags = libc::MAP_ANON | libc::MAP_PRIVATE | libc::MAP_JIT;
 
     #[cfg(target_os = "linux")]
     let flags = libc::MAP_ANONYMOUS | libc::MAP_PRIVATE;
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm"))]
-    {
+    if let Some(src) = src {
         #[cfg(target_os = "macos")]
         let max_range: u64 = 0x8000_0000; // ±2GB
 
@@ -89,7 +87,7 @@ fn allocate_jit_memory_unix(_src: &FuncPtrInternal, code_size: usize) -> *mut u8
         #[cfg(all(target_os = "linux", target_arch = "arm"))]
         let max_range: u64 = 0x1000000; // ±16MB
 
-        let original_addr = _src.as_ptr() as u64;
+        let original_addr = src.as_ptr() as u64;
         let page_size = unsafe { sysconf(_SC_PAGESIZE) as u64 };
 
         // Search outward from the function address to find the CLOSEST free page.
@@ -129,6 +127,13 @@ fn allocate_jit_memory_unix(_src: &FuncPtrInternal, code_size: usize) -> *mut u8
                     }
                 }
             }
+            // Linux can satisfy the first hint near a shared library. Only query
+            // the surrounding mappings if that cheap attempt failed.
+            #[cfg(target_os = "linux")]
+            if offset == 0 {
+                offset = skip_mapped_pages(original_addr, page_size, max_range);
+                continue;
+            }
             offset += page_size;
         }
 
@@ -136,10 +141,7 @@ fn allocate_jit_memory_unix(_src: &FuncPtrInternal, code_size: usize) -> *mut u8
             "Failed to allocate JIT memory within ±{max_range} of source on {} arch",
             std::env::consts::ARCH
         );
-    }
-
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "arm")))]
-    {
+    } else {
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -160,6 +162,41 @@ fn allocate_jit_memory_unix(_src: &FuncPtrInternal, code_size: usize) -> *mut u8
 
         ptr as *mut u8
     }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "arm"))]
+fn skip_mapped_pages(original_addr: u64, page_size: u64, max_range: u64) -> u64 {
+    // Linux mincore succeeds only if every page is mapped, resident or not.
+    // Skip a batch only when both sides are occupied. On any error, narrow
+    // the batch until the ordinary mmap loop can try the first uncertain page.
+    let page = original_addr / page_size * page_size;
+    let mut offset = page_size;
+    // mincore writes one byte per kernel page. Bound the byte length using
+    // the smallest supported Linux page size, even if sysconf is mocked.
+    let mut residency = std::mem::MaybeUninit::<[u8; 1024]>::uninit();
+    let mut batch = std::mem::size_of_val(&residency) as u64 * 4096;
+    while batch >= page_size && offset < max_range {
+        let len = batch.min(max_range - offset);
+        let mut mapped = |start: u64| {
+            // Don't consume a test's mock of the libc mincore wrapper.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_mincore,
+                    start as *mut c_void,
+                    len as usize,
+                    residency.as_mut_ptr(),
+                ) == 0
+            }
+        };
+        let lower = page.checked_sub(offset + len - page_size);
+        if lower.is_some_and(&mut mapped) && mapped(page + offset) {
+            offset += len;
+        } else {
+            batch /= 2;
+        }
+    }
+    offset
 }
 
 // See https://github.com/microsoft/injectorppforrust/issues/84
@@ -489,6 +526,30 @@ unsafe fn clear_cache(start: *mut u8, end: *mut u8) {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_jit_search_skips_nonresident_mapped_pages() {
+        let page_size = unsafe { sysconf(_SC_PAGESIZE) as u64 };
+        let len = 256 * page_size;
+        let mapping = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len as usize,
+                PROT_NONE,
+                MAP_ANONYMOUS | MAP_PRIVATE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, MAP_FAILED);
+        let mut status = 0;
+        let can_probe = unsafe { libc::mincore(mapping, page_size as usize, &mut status) == 0 };
+        let source = mapping as u64 + len / 2 + 16;
+        let offset = skip_mapped_pages(source, page_size, len / 4);
+        unsafe { libc::munmap(mapping, len as usize) };
+        assert_eq!(offset, if can_probe { len / 4 } else { page_size });
+    }
 
     /// A dummy function used as the "source" address for JIT allocation tests.
     #[inline(never)]
